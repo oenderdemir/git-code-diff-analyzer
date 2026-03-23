@@ -1,0 +1,34 @@
+package com.example.diffanalyzer.model.enumtype;
+
+/**
+ * Enumerates supported structural and semantic code change types.
+ */
+public enum ChangeType {
+    CLASS_ADDED,
+    CLASS_REMOVED,
+    CLASS_RENAMED,
+    CLASS_MOVED,
+    MODULE_CHANGED,
+    PACKAGE_CHANGED,
+    FIELD_ADDED,
+    FIELD_REMOVED,
+    FIELD_CHANGED,
+    METHOD_ADDED,
+    METHOD_REMOVED,
+    METHOD_RENAMED,
+    METHOD_SIGNATURE_CHANGED,
+    METHOD_BODY_CHANGED,
+    MODIFIER_CHANGED,
+    ANNOTATION_CHANGED,
+    INHERITANCE_CHANGED,
+    IF_ADDED,
+    IF_REMOVED,
+    METHOD_CALL_CHANGED,
+    EXCEPTION_ADDED,
+    EXCEPTION_REMOVED,
+    NULL_CHECK_ADDED,
+    NULL_CHECK_REMOVED,
+    RETURN_STATEMENT_CHANGED,
+    TRY_CATCH_ADDED,
+    TRY_CATCH_REMOVED
+}

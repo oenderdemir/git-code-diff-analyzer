@@ -1,0 +1,37 @@
+# Maven / Java build output
+target/
+out/
+build/
+*.class
+*.jar
+*.war
+*.ear
+
+# Local Maven repository used in sandboxed runs
+.m2/
+
+# Logs
+*.log
+logs/
+
+# IDE files
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.project
+.classpath
+.settings/
+.factorypath
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~

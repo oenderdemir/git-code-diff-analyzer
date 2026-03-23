@@ -1,0 +1,28 @@
+spring:
+  application:
+    name: git-code-diff-analyzer
+
+analysis:
+  default-java-version: 8
+  default-exclude-path-patterns:
+    - "**/generated/**"
+    - "**/generated-sources/**"
+    - "**/build/generated/**"
+    - "**/target/generated-sources/**"
+  default-exclude-file-name-patterns:
+    - "Q*.java"
+    - "*MapperImpl.java"
+
+server:
+  error:
+    include-message: always
+    include-binding-errors: always
+
+logging:
+  level:
+    com.example.diffanalyzer: INFO
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+  
