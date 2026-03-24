@@ -6,8 +6,10 @@ package com.example.diffanalyzer.model.enumtype;
 public enum ChangeType {
     CLASS_ADDED,
     CLASS_REMOVED,
+    COPY_ADDED,
     CLASS_RENAMED,
     CLASS_MOVED,
+    MOVE_AND_REFACTORED,
     MODULE_CHANGED,
     PACKAGE_CHANGED,
     FIELD_ADDED,

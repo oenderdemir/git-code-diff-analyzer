@@ -20,6 +20,7 @@ import java.util.List;
 public class AnalysisProperties {
 
     private int defaultJavaVersion = 17;
+    private int parallelism = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
     private List<String> defaultExcludePathPatterns = new ArrayList<>(List.of(
             "**/generated/**",
             "**/generated-sources/**",
@@ -52,6 +53,13 @@ public class AnalysisProperties {
         } catch (IllegalArgumentException exception) {
             throw new DiffAnalysisException("Unsupported Java version for analysis: " + javaVersion);
         }
+    }
+
+    public int resolveParallelism() {
+        if (parallelism < 1) {
+            throw new DiffAnalysisException("analysis parallelism must be greater than 0");
+        }
+        return parallelism;
     }
 
     private void validateJavaVersion(int javaVersion) {

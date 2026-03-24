@@ -290,6 +290,144 @@ class DiffAnalysisControllerIntegrationTest {
     }
 
     @Test
+    void shouldTreatSameClassMovedAcrossModuleAndPackageAsRefactorNotAdd() throws Exception {
+        Path repoDir = tempDir.resolve("module-package-move-repo");
+        Files.createDirectories(repoDir);
+
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            Path oldJavaFile = repoDir.resolve("src/main/java/gov/xxx/util/A.java");
+            writeJavaFile(oldJavaFile, sameClassBeforeVersion());
+            git.add().addFilepattern(".").call();
+            RevCommit firstCommit = git.commit()
+                    .setMessage("Legacy layout")
+                    .setAuthor("Test", "test@example.com")
+                    .call();
+
+            git.rm().addFilepattern("src/main/java/gov/xxx/util/A.java").call();
+            Path newJavaFile = repoDir.resolve("core/src/main/java/gov/yyy/kubik/core/model/A.java");
+            writeJavaFile(newJavaFile, sameClassAfterVersion());
+            git.add().addFilepattern(".").call();
+            RevCommit secondCommit = git.commit()
+                    .setMessage("Move to module and package")
+                    .setAuthor("Test", "test@example.com")
+                    .call();
+
+            DiffRequest request = DiffRequest.builder()
+                    .repoPath(repoDir.toString())
+                    .oldRevision(firstCommit.getName())
+                    .newRevision(secondCommit.getName())
+                    .javaVersion(17)
+                    .detectMoves(true)
+                    .ignoreComments(true)
+                    .ignoreWhitespace(true)
+                    .build();
+
+            mockMvc.perform(post("/api/diff/analyze")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(request)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.summary.totalFiles").value(1))
+                    .andExpect(jsonPath("$.files[0].filePath").value("core/src/main/java/gov/yyy/kubik/core/model/A.java"))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("MODULE_CHANGED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("PACKAGE_CHANGED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", anyOf(hasItem("CLASS_MOVED"), hasItem("CLASS_RENAMED"))))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", not(hasItem("CLASS_ADDED"))))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", not(hasItem("CLASS_REMOVED"))));
+        }
+    }
+
+    @Test
+    void shouldDetectCopyAddedWhenOldSourceStillExists() throws Exception {
+        Path repoDir = tempDir.resolve("copy-added-repo");
+        Files.createDirectories(repoDir);
+
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            Path oldJavaFile = repoDir.resolve("src/main/java/gov/xxx/util/A.java");
+            writeJavaFile(oldJavaFile, sameClassBeforeVersion());
+            git.add().addFilepattern(".").call();
+            RevCommit firstCommit = git.commit()
+                    .setMessage("Initial source")
+                    .setAuthor("Test", "test@example.com")
+                    .call();
+
+            Path copiedJavaFile = repoDir.resolve("core/src/main/java/gov/yyy/kubik/core/model/A.java");
+            writeJavaFile(copiedJavaFile, sameClassAfterVersion());
+            git.add().addFilepattern(".").call();
+            RevCommit secondCommit = git.commit()
+                    .setMessage("Copy class into module")
+                    .setAuthor("Test", "test@example.com")
+                    .call();
+
+            DiffRequest request = DiffRequest.builder()
+                    .repoPath(repoDir.toString())
+                    .oldRevision(firstCommit.getName())
+                    .newRevision(secondCommit.getName())
+                    .javaVersion(17)
+                    .detectMoves(true)
+                    .ignoreComments(true)
+                    .ignoreWhitespace(true)
+                    .build();
+
+            mockMvc.perform(post("/api/diff/analyze")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(request)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.summary.totalFiles").value(1))
+                    .andExpect(jsonPath("$.files[0].filePath").value("core/src/main/java/gov/yyy/kubik/core/model/A.java"))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("COPY_ADDED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("MODULE_CHANGED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("PACKAGE_CHANGED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", not(hasItem("CLASS_ADDED"))));
+        }
+    }
+
+    @Test
+    void shouldDetectMoveAndRefactoredForMovedClassWithBehaviorChange() throws Exception {
+        Path repoDir = tempDir.resolve("move-and-refactor-repo");
+        Files.createDirectories(repoDir);
+
+        try (Git git = Git.init().setDirectory(repoDir.toFile()).call()) {
+            Path oldJavaFile = repoDir.resolve("legacy-module/src/main/java/com/example/service/OrderService.java");
+            writeJavaFile(oldJavaFile, multiModuleBeforeVersion());
+            git.add().addFilepattern(".").call();
+            RevCommit firstCommit = git.commit()
+                    .setMessage("Initial legacy module")
+                    .setAuthor("Test", "test@example.com")
+                    .call();
+
+            git.rm().addFilepattern("legacy-module/src/main/java/com/example/service/OrderService.java").call();
+            Path newJavaFile = repoDir.resolve("shared-module/src/main/java/com/example/service/OrderManager.java");
+            writeJavaFile(newJavaFile, multiModuleAfterVersionWithBehaviorChange());
+            git.add().addFilepattern(".").call();
+            RevCommit secondCommit = git.commit()
+                    .setMessage("Move and refactor service")
+                    .setAuthor("Test", "test@example.com")
+                    .call();
+
+            DiffRequest request = DiffRequest.builder()
+                    .repoPath(repoDir.toString())
+                    .oldRevision(firstCommit.getName())
+                    .newRevision(secondCommit.getName())
+                    .javaVersion(17)
+                    .detectMoves(true)
+                    .ignoreComments(true)
+                    .ignoreWhitespace(true)
+                    .build();
+
+            mockMvc.perform(post("/api/diff/analyze")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(request)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.summary.totalFiles").value(1))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("MODULE_CHANGED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("CLASS_RENAMED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("METHOD_RENAMED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("METHOD_BODY_CHANGED")))
+                    .andExpect(jsonPath("$.files[0].changes[*].type", hasItem("MOVE_AND_REFACTORED")));
+        }
+    }
+
+    @Test
     void shouldExportAnalysisAsExcelWorkbook() throws Exception {
         Path repoDir = tempDir.resolve("excel-repo");
         Files.createDirectories(repoDir);
@@ -546,6 +684,48 @@ class DiffAnalysisControllerIntegrationTest {
 
                     public String fetch(String orderId) {
                         return orderId;
+                    }
+                }
+                """;
+    }
+
+    private String multiModuleAfterVersionWithBehaviorChange() {
+        return """
+                package com.example.service;
+
+                public class OrderManager {
+
+                    public String fetch(String orderId) {
+                        if (orderId == null) {
+                            throw new IllegalArgumentException("orderId cannot be null");
+                        }
+                        return orderId.trim();
+                    }
+                }
+                """;
+    }
+
+    private String sameClassBeforeVersion() {
+        return """
+                package gov.xxx.util;
+
+                public class A {
+
+                    public String value() {
+                        return "ok";
+                    }
+                }
+                """;
+    }
+
+    private String sameClassAfterVersion() {
+        return """
+                package gov.yyy.kubik.core.model;
+
+                public class A {
+
+                    public String value() {
+                        return "ok";
                     }
                 }
                 """;

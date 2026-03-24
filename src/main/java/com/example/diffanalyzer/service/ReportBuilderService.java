@@ -131,8 +131,10 @@ public class ReportBuilderService {
                 change.getType() == ChangeType.METHOD_BODY_CHANGED
                         || change.getType() == ChangeType.METHOD_SIGNATURE_CHANGED
                         || change.getType() == ChangeType.METHOD_RENAMED
+                        || change.getType() == ChangeType.MOVE_AND_REFACTORED
                         || change.getType() == ChangeType.INHERITANCE_CHANGED
                         || change.getType() == ChangeType.CLASS_RENAMED
+                        || change.getType() == ChangeType.COPY_ADDED
                         || change.getType() == ChangeType.MODULE_CHANGED
                         || change.getType() == ChangeType.CLASS_MOVED
                         || change.getType() == ChangeType.PACKAGE_CHANGED);
@@ -148,6 +150,7 @@ public class ReportBuilderService {
                 || change.getType() == ChangeType.NULL_CHECK_ADDED
                 || change.getType() == ChangeType.NULL_CHECK_REMOVED
                 || change.getType() == ChangeType.RETURN_STATEMENT_CHANGED
+                || change.getType() == ChangeType.MOVE_AND_REFACTORED
                 || change.getType() == ChangeType.TRY_CATCH_ADDED
                 || change.getType() == ChangeType.TRY_CATCH_REMOVED);
     }
@@ -158,11 +161,13 @@ public class ReportBuilderService {
                         || change.getType() == ChangeType.MODULE_CHANGED
                         || change.getType() == ChangeType.CLASS_MOVED
                         || change.getType() == ChangeType.CLASS_RENAMED
-                        || change.getType() == ChangeType.METHOD_RENAMED)) {
+                        || change.getType() == ChangeType.METHOD_RENAMED
+                        || change.getType() == ChangeType.COPY_ADDED)) {
             return false;
         }
         return result.getImportance().getSeverity() >= ImportanceLevel.HIGH.getSeverity()
                 || result.getChanges().stream().anyMatch(change -> change.getType() == ChangeType.METHOD_BODY_CHANGED
+                || change.getType() == ChangeType.MOVE_AND_REFACTORED
                 || change.getType() == ChangeType.ANNOTATION_CHANGED
                 || change.getType() == ChangeType.MODIFIER_CHANGED
                 || change.getType() == ChangeType.FIELD_CHANGED
@@ -182,7 +187,8 @@ public class ReportBuilderService {
                         || change.getType() == ChangeType.MODULE_CHANGED
                         || change.getType() == ChangeType.CLASS_MOVED
                         || change.getType() == ChangeType.CLASS_RENAMED
-                        || change.getType() == ChangeType.METHOD_RENAMED);
+                        || change.getType() == ChangeType.METHOD_RENAMED
+                        || change.getType() == ChangeType.COPY_ADDED);
     }
 
     private ReviewFinding toReviewFinding(FileDiffResult result) {
@@ -260,6 +266,9 @@ public class ReportBuilderService {
     }
 
     private String buildRationale(FileDiffResult result, Set<ChangeType> changeTypes) {
+        if (changeTypes.contains(ChangeType.MOVE_AND_REFACTORED)) {
+            return "Kod taşınmış veya kopyalanmış görünüyor, ancak aynı anda davranışsal değişiklikler de içeriyor. Refactor olarak görülmemeli; eski ve yeni davranış birlikte incelenmeli.";
+        }
         if (changeTypes.contains(ChangeType.METHOD_SIGNATURE_CHANGED)) {
             return "Public veya externally consumed API sözleşmesini etkileyebilecek method signature değişikliği içeriyor.";
         }
@@ -280,6 +289,9 @@ public class ReportBuilderService {
         }
         if (changeTypes.contains(ChangeType.MODULE_CHANGED)) {
             return "Kod başka bir module taşınmış görünüyor. Bu genelde mimari refactor niteliğindedir, ancak build bağımlılıkları ve component scanning kontrol edilmelidir.";
+        }
+        if (changeTypes.contains(ChangeType.COPY_ADDED)) {
+            return "Benzer kod eski konumunu korurken yeni bir konuma da eklenmiş görünüyor. Bu bir kopyalama/refactor olabilir; duplicate davranış ve yeni wiring etkisi kontrol edilmelidir.";
         }
         if (changeTypes.contains(ChangeType.PACKAGE_CHANGED) || changeTypes.contains(ChangeType.CLASS_MOVED)) {
             return "Çıktı büyük ölçüde refactor veya taşıma niteliği taşıyor. Wiring ve package scanning etkisi kontrol edilmeli.";

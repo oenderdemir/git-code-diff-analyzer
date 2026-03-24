@@ -460,6 +460,7 @@ public class BasicJavaAstAnalysisService {
                     .score(methodRenameScore(oldMethod, renamedMethod))
                     .build());
             addModifierAndAnnotationChanges(oldMethod, renamedMethod, changes);
+            addMethodBodyChangeIfNeeded(oldMethod, renamedMethod, request, changes);
         }
 
         unmatchedOldMethods.removeAll(matchedOldMethods);
@@ -503,6 +504,11 @@ public class BasicJavaAstAnalysisService {
         score += Objects.equals(oldMethod.getModifiers(), newMethod.getModifiers()) ? 1 : 0;
         score += Objects.equals(oldMethod.getAnnotations(), newMethod.getAnnotations()) ? 1 : 0;
         score += sameNormalizedBody(oldMethod, newMethod, request) ? 4 : 0;
+        if (!sameNormalizedBody(oldMethod, newMethod, request)
+                && Objects.equals(oldMethod.getReturnType(), newMethod.getReturnType())
+                && Objects.equals(oldMethod.getParameterTypes(), newMethod.getParameterTypes())) {
+            score += 1;
+        }
         return score;
     }
 

@@ -12,6 +12,8 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Reads file contents from a Git repository at a specific revision.
@@ -44,6 +46,34 @@ public class GitContentReader {
             throw new DiffAnalysisException(
                     "Failed to read file content from repository for path: " + filePath,
                     exception);
+        }
+    }
+
+    public List<String> listJavaFiles(Repository repository, String revision) {
+        try {
+            ObjectId commitId = repository.resolve(revision + "^{commit}");
+            if (commitId == null) {
+                throw new DiffAnalysisException("Revision could not be resolved: " + revision);
+            }
+
+            try (RevWalk revWalk = new RevWalk(repository)) {
+                RevCommit commit = revWalk.parseCommit(commitId);
+                RevTree tree = commit.getTree();
+                List<String> javaFiles = new ArrayList<>();
+                try (TreeWalk treeWalk = new TreeWalk(repository)) {
+                    treeWalk.addTree(tree);
+                    treeWalk.setRecursive(true);
+                    while (treeWalk.next()) {
+                        String path = treeWalk.getPathString();
+                        if (path != null && path.toLowerCase().endsWith(".java")) {
+                            javaFiles.add(path);
+                        }
+                    }
+                }
+                return javaFiles;
+            }
+        } catch (IOException exception) {
+            throw new DiffAnalysisException("Failed to list Java files from repository", exception);
         }
     }
 }

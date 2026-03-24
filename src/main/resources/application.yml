@@ -4,6 +4,7 @@ spring:
 
 analysis:
   default-java-version: 8
+  parallelism: 4
   default-exclude-path-patterns:
     - "**/generated/**"
     - "**/generated-sources/**"

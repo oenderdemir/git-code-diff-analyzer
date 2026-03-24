@@ -9,6 +9,7 @@ import com.example.diffanalyzer.model.request.DiffRequest;
 import com.example.diffanalyzer.model.response.CodeChange;
 import com.example.diffanalyzer.model.response.DiffReportResponse;
 import com.example.diffanalyzer.model.response.FileDiffResult;
+import com.example.diffanalyzer.parser.MethodNormalizer;
 import lombok.RequiredArgsConstructor;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.springframework.http.HttpStatus;
@@ -20,10 +21,16 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Locale;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -37,6 +44,8 @@ public class DiffOrchestratorService {
     private static final Pattern MULTI_STAR = Pattern.compile("\\*\\*");
     private static final Pattern SINGLE_STAR = Pattern.compile("(?<!\\.)\\*");
     private static final Pattern QUESTION_MARK = Pattern.compile("\\?");
+    private static final Pattern PACKAGE_LINES = Pattern.compile("(?m)^\\s*package\\s+.*?;\\s*$");
+    private static final Pattern IMPORT_LINES = Pattern.compile("(?m)^\\s*import\\s+.*?;\\s*$");
     private static final List<String> JAVA_SOURCE_ROOTS = List.of(
             "/src/main/java/",
             "/src/test/java/",
@@ -47,11 +56,13 @@ public class DiffOrchestratorService {
     private final GitDiffService gitDiffService;
     private final AdvancedGumTreeAnalysisService advancedGumTreeAnalysisService;
     private final com.example.diffanalyzer.parser.JavaStructureExtractor javaStructureExtractor;
+    private final MethodNormalizer methodNormalizer;
     private final ReportBuilderService reportBuilderService;
 
     public DiffReportResponse analyze(DiffRequest request) {
         DiffRequest normalizedRequest = normalizeRequest(request);
         validateRequest(normalizedRequest);
+        Map<String, StructureFingerprint> fingerprintCache = new ConcurrentHashMap<>();
 
         List<GitDiffService.ChangedJavaFile> changedFiles = gitDiffService.getChangedJavaFiles(
                 normalizedRequest.getRepoPath(),
@@ -60,13 +71,13 @@ public class DiffOrchestratorService {
 
         List<AnalysisCandidate> candidates = changedFiles.stream()
                 .filter(changedFile -> !shouldExclude(changedFile, normalizedRequest))
-                .map(changedFile -> toAnalysisCandidate(changedFile, normalizedRequest))
+                .map(changedFile -> toAnalysisCandidate(changedFile, normalizedRequest, fingerprintCache))
                 .toList();
 
-        List<FileDiffResult> fileDiffResults = normalizeMoveCandidates(candidates, normalizedRequest).stream()
+        List<AnalysisCandidate> normalizedCandidates = normalizeMoveCandidates(candidates, normalizedRequest, fingerprintCache).stream()
                 .sorted(Comparator.comparing(AnalysisCandidate::reportPath))
-                .map(candidate -> analyzeCandidate(candidate, normalizedRequest))
                 .toList();
+        List<FileDiffResult> fileDiffResults = analyzeCandidatesInParallel(normalizedCandidates, normalizedRequest);
 
         return reportBuilderService.buildReport(fileDiffResults);
     }
@@ -121,6 +132,15 @@ public class DiffOrchestratorService {
         if (!candidate.syntheticChanges().isEmpty()) {
             List<CodeChange> mergedChanges = new ArrayList<>(candidate.syntheticChanges());
             mergedChanges.addAll(result.getChanges());
+            if (hasMoveLikeSignal(candidate.syntheticChanges()) && hasSubstantiveChange(result.getChanges())) {
+                mergedChanges.add(CodeChange.builder()
+                        .type(ChangeType.MOVE_AND_REFACTORED)
+                        .target(candidate.reportPath())
+                        .oldValue(candidate.oldPath())
+                        .newValue(candidate.newPath())
+                        .score(7)
+                        .build());
+            }
             result.setChanges(mergedChanges);
 
             ImportanceLevel syntheticImportance = ImportanceLevel.fromScore(candidate.syntheticChanges().stream()
@@ -133,11 +153,35 @@ public class DiffOrchestratorService {
         return result;
     }
 
-    private AnalysisCandidate toAnalysisCandidate(GitDiffService.ChangedJavaFile changedFile, DiffRequest request) {
+    private boolean hasMoveLikeSignal(List<CodeChange> changes) {
+        return changes.stream().map(CodeChange::getType).anyMatch(type ->
+                type == ChangeType.COPY_ADDED
+                        || type == ChangeType.MODULE_CHANGED
+                        || type == ChangeType.PACKAGE_CHANGED
+                        || type == ChangeType.CLASS_MOVED
+                        || type == ChangeType.CLASS_RENAMED
+                        || type == ChangeType.METHOD_RENAMED);
+    }
+
+    private boolean hasSubstantiveChange(List<CodeChange> changes) {
+        return changes.stream().map(CodeChange::getType).anyMatch(type ->
+                type != ChangeType.COPY_ADDED
+                        && type != ChangeType.MODULE_CHANGED
+                        && type != ChangeType.PACKAGE_CHANGED
+                        && type != ChangeType.CLASS_MOVED
+                        && type != ChangeType.CLASS_RENAMED
+                        && type != ChangeType.METHOD_RENAMED
+                        && type != ChangeType.MOVE_AND_REFACTORED);
+    }
+
+    private AnalysisCandidate toAnalysisCandidate(
+            GitDiffService.ChangedJavaFile changedFile,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
         String oldContent = readContentForSide(request, changedFile, true);
         String newContent = readContentForSide(request, changedFile, false);
-        List<CodeChange> syntheticChanges = request.isDetectMoves()
-                ? detectRefactorChanges(changedFile.oldPath(), changedFile.newPath(), oldContent, newContent, request)
+        List<CodeChange> syntheticChanges = shouldDetectDirectRefactor(changedFile, request)
+                ? detectRefactorChanges(changedFile.oldPath(), changedFile.newPath(), oldContent, newContent, request, fingerprintCache)
                 : List.of();
 
         return new AnalysisCandidate(
@@ -150,7 +194,42 @@ public class DiffOrchestratorService {
                 syntheticChanges);
     }
 
-    private List<AnalysisCandidate> normalizeMoveCandidates(List<AnalysisCandidate> candidates, DiffRequest request) {
+    private boolean shouldDetectDirectRefactor(GitDiffService.ChangedJavaFile changedFile, DiffRequest request) {
+        if (!request.isDetectMoves()) {
+            return false;
+        }
+        if (changedFile.oldPath() == null || changedFile.newPath() == null) {
+            return false;
+        }
+        return changedFile.changeType() == DiffEntry.ChangeType.RENAME
+                || changedFile.changeType() == DiffEntry.ChangeType.COPY;
+    }
+
+    private List<FileDiffResult> analyzeCandidatesInParallel(List<AnalysisCandidate> candidates, DiffRequest request) {
+        int parallelism = Math.min(analysisProperties.resolveParallelism(), Math.max(1, candidates.size()));
+        if (parallelism <= 1 || candidates.size() <= 1) {
+            return candidates.stream()
+                    .map(candidate -> analyzeCandidate(candidate, request))
+                    .toList();
+        }
+
+        ExecutorService executorService = Executors.newFixedThreadPool(parallelism);
+        try {
+            List<CompletableFuture<FileDiffResult>> futures = candidates.stream()
+                    .map(candidate -> CompletableFuture.supplyAsync(() -> analyzeCandidate(candidate, request), executorService))
+                    .toList();
+            return futures.stream()
+                    .map(CompletableFuture::join)
+                    .toList();
+        } finally {
+            executorService.shutdown();
+        }
+    }
+
+    private List<AnalysisCandidate> normalizeMoveCandidates(
+            List<AnalysisCandidate> candidates,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
         if (!request.isDetectMoves()) {
             return candidates;
         }
@@ -168,7 +247,12 @@ public class DiffOrchestratorService {
 
         Set<AnalysisCandidate> consumedAdds = new HashSet<>();
         for (AnalysisCandidate deletedCandidate : remainingDeletes) {
-            AnalysisCandidate matchedAdd = findBestMoveTarget(deletedCandidate, remainingAdds, consumedAdds, request);
+            AnalysisCandidate matchedAdd = findBestMoveTarget(
+                    deletedCandidate,
+                    remainingAdds,
+                    consumedAdds,
+                    request,
+                    fingerprintCache);
             if (matchedAdd == null) {
                 normalized.add(deletedCandidate);
                 continue;
@@ -180,7 +264,8 @@ public class DiffOrchestratorService {
                     matchedAdd.newPath(),
                     deletedCandidate.oldContent(),
                     matchedAdd.newContent(),
-                    request);
+                    request,
+                    fingerprintCache);
 
             normalized.add(new AnalysisCandidate(
                     matchedAdd.reportPath(),
@@ -196,32 +281,147 @@ public class DiffOrchestratorService {
                 .filter(candidate -> !consumedAdds.contains(candidate))
                 .forEach(normalized::add);
 
-        return normalized;
+        return enrichCopyCandidates(
+                normalized,
+                remainingAdds.stream()
+                        .filter(candidate -> !consumedAdds.contains(candidate))
+                        .toList(),
+                remainingDeletes,
+                request,
+                fingerprintCache);
+    }
+
+    private List<AnalysisCandidate> enrichCopyCandidates(
+            List<AnalysisCandidate> normalized,
+            List<AnalysisCandidate> unmatchedAdds,
+            List<AnalysisCandidate> remainingDeletes,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
+        if (unmatchedAdds.isEmpty()) {
+            return normalized;
+        }
+
+        Set<String> deletedOldPaths = remainingDeletes.stream()
+                .map(AnalysisCandidate::oldPath)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<String, String> oldContentCache = gitDiffService.listJavaFilesAtRevision(
+                        request.getRepoPath(),
+                        request.getOldRevision())
+                .stream()
+                .filter(path -> !deletedOldPaths.contains(path))
+                .filter(path -> !matchesExcludedPattern(path, request))
+                .filter(path -> !matchesExcludedFileNamePattern(path, request))
+                .filter(path -> !request.isIgnoreGeneratedSources() || !isGeneratedSource(path, request))
+                .collect(Collectors.toMap(
+                        path -> path,
+                        path -> gitDiffService.readFileContent(request.getRepoPath(), request.getOldRevision(), path)));
+
+        List<AnalysisCandidate> enriched = new ArrayList<>(normalized);
+        for (AnalysisCandidate addCandidate : unmatchedAdds) {
+            AnalysisCandidate copySource = findBestCopySource(addCandidate, oldContentCache, request, fingerprintCache);
+            if (copySource == null) {
+                continue;
+            }
+
+            List<CodeChange> syntheticChanges = new ArrayList<>();
+            syntheticChanges.add(CodeChange.builder()
+                    .type(ChangeType.COPY_ADDED)
+                    .target(copyTarget(addCandidate.newPath(), copySource.oldContent(), addCandidate.newContent(), request, fingerprintCache))
+                    .oldValue(copySource.oldPath())
+                    .newValue(addCandidate.newPath())
+                    .score(3)
+                    .build());
+            syntheticChanges.addAll(detectRefactorChanges(
+                    copySource.oldPath(),
+                    addCandidate.newPath(),
+                    copySource.oldContent(),
+                    addCandidate.newContent(),
+                    request,
+                    fingerprintCache));
+
+            enriched.remove(addCandidate);
+            enriched.add(new AnalysisCandidate(
+                    addCandidate.reportPath(),
+                    copySource.oldPath(),
+                    addCandidate.newPath(),
+                    copySource.oldContent(),
+                    addCandidate.newContent(),
+                    DiffEntry.ChangeType.COPY,
+                    syntheticChanges));
+        }
+
+        return enriched;
     }
 
     private AnalysisCandidate findBestMoveTarget(
             AnalysisCandidate deletedCandidate,
             List<AnalysisCandidate> addCandidates,
             Set<AnalysisCandidate> consumedAdds,
-            DiffRequest request) {
-        return addCandidates.stream()
-                .filter(candidate -> !consumedAdds.contains(candidate))
-                .max(Comparator.comparingInt(candidate -> moveCandidateScore(deletedCandidate, candidate, request)))
-                .filter(candidate -> moveCandidateScore(deletedCandidate, candidate, request) >= 6)
-                .orElse(null);
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
+        AnalysisCandidate bestCandidate = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (AnalysisCandidate candidate : addCandidates) {
+            if (consumedAdds.contains(candidate)) {
+                continue;
+            }
+            int candidateScore = moveCandidateScore(deletedCandidate, candidate, request, fingerprintCache);
+            if (candidateScore > bestScore) {
+                bestScore = candidateScore;
+                bestCandidate = candidate;
+            }
+        }
+        return bestScore >= 6 ? bestCandidate : null;
     }
 
-    private int moveCandidateScore(AnalysisCandidate deletedCandidate, AnalysisCandidate addedCandidate, DiffRequest request) {
-        StructureFingerprint oldFingerprint = createFingerprint(deletedCandidate.oldContent(), request);
-        StructureFingerprint newFingerprint = createFingerprint(addedCandidate.newContent(), request);
+    private AnalysisCandidate findBestCopySource(
+            AnalysisCandidate addedCandidate,
+            Map<String, String> oldContentCache,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
+        AnalysisCandidate bestCandidate = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (Map.Entry<String, String> entry : oldContentCache.entrySet()) {
+            AnalysisCandidate candidate = new AnalysisCandidate(
+                    addedCandidate.reportPath(),
+                    entry.getKey(),
+                    addedCandidate.newPath(),
+                    entry.getValue(),
+                    addedCandidate.newContent(),
+                    DiffEntry.ChangeType.COPY,
+                    List.of());
+            int candidateScore = moveCandidateScore(candidate, addedCandidate, request, fingerprintCache);
+            if (candidateScore > bestScore) {
+                bestScore = candidateScore;
+                bestCandidate = candidate;
+            }
+        }
+        return bestScore >= 8 ? bestCandidate : null;
+    }
+
+    private int moveCandidateScore(
+            AnalysisCandidate deletedCandidate,
+            AnalysisCandidate addedCandidate,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
+        StructureFingerprint oldFingerprint = createFingerprint(deletedCandidate.oldContent(), request, fingerprintCache);
+        StructureFingerprint newFingerprint = createFingerprint(addedCandidate.newContent(), request, fingerprintCache);
         Set<String> commonClasses = intersection(oldFingerprint.classNames(), newFingerprint.classNames());
         int score = commonClasses.size() * 4;
         score += intersection(oldFingerprint.methodSignatures(), newFingerprint.methodSignatures()).size() * 2;
         score += intersection(oldFingerprint.fieldNames(), newFingerprint.fieldNames()).size();
         score += intersection(oldFingerprint.methodBodyHashes(), newFingerprint.methodBodyHashes()).size() * 2;
         score += relativePathSimilarity(deletedCandidate.oldPath(), addedCandidate.newPath(), oldFingerprint, newFingerprint);
-        if (Objects.equals(fileNameOf(deletedCandidate.oldPath()), fileNameOf(addedCandidate.newPath()))) {
+        if (equalsIgnoreCase(fileNameOf(deletedCandidate.oldPath()), fileNameOf(addedCandidate.newPath()))) {
             score += 2;
+        }
+        if (equalsIgnoreCase(oldFingerprint.primaryClassName(), newFingerprint.primaryClassName())) {
+            score += 4;
+        }
+        if (!oldFingerprint.normalizedSourceSignature().isBlank()
+                && oldFingerprint.normalizedSourceSignature().equals(newFingerprint.normalizedSourceSignature())) {
+            score += 8;
         }
         return score;
     }
@@ -231,18 +431,20 @@ public class DiffOrchestratorService {
             String newPath,
             String oldContent,
             String newContent,
-            DiffRequest request) {
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
         if (oldPath == null || newPath == null || normalizePath(oldPath).equals(normalizePath(newPath))) {
             return List.of();
         }
 
-        StructureFingerprint oldFingerprint = createFingerprint(oldContent, request);
-        StructureFingerprint newFingerprint = createFingerprint(newContent, request);
+        StructureFingerprint oldFingerprint = createFingerprint(oldContent, request, fingerprintCache);
+        StructureFingerprint newFingerprint = createFingerprint(newContent, request, fingerprintCache);
         Set<String> commonClasses = intersection(oldFingerprint.classNames(), newFingerprint.classNames());
         boolean structurallyRelated = moveCandidateScore(
                 new AnalysisCandidate(newPath, oldPath, newPath, oldContent, newContent, DiffEntry.ChangeType.RENAME, List.of()),
                 new AnalysisCandidate(newPath, oldPath, newPath, oldContent, newContent, DiffEntry.ChangeType.RENAME, List.of()),
-                request) >= 4;
+                request,
+                fingerprintCache) >= 4;
         if (commonClasses.isEmpty() && !structurallyRelated) {
             return List.of();
         }
@@ -281,7 +483,11 @@ public class DiffOrchestratorService {
                     .newValue(newPrimaryClass)
                     .score(4)
                     .build());
-        } else if (changes.isEmpty()) {
+        }
+        if (!oldPrimaryClass.isBlank()
+                && !newPrimaryClass.isBlank()
+                && Objects.equals(oldPrimaryClass, newPrimaryClass)
+                && !normalizePath(oldPath).equals(normalizePath(newPath))) {
             changes.add(CodeChange.builder()
                     .type(ChangeType.CLASS_MOVED)
                     .target(target)
@@ -293,26 +499,40 @@ public class DiffOrchestratorService {
         return changes;
     }
 
-    private StructureFingerprint createFingerprint(String sourceCode, DiffRequest request) {
-        List<ParsedClass> classes = javaStructureExtractor.extractClasses(sourceCode, request.getJavaVersion());
-        Set<String> classNames = classes.stream()
-                .map(ParsedClass::getName)
-                .collect(Collectors.toCollection(TreeSet::new));
-        Set<String> methodSignatures = classes.stream()
-                .flatMap(parsedClass -> parsedClass.getMethods().stream())
-                .map(com.example.diffanalyzer.model.internal.ParsedMethod::getSignature)
-                .collect(Collectors.toCollection(TreeSet::new));
-        Set<String> fieldNames = classes.stream()
-                .flatMap(parsedClass -> parsedClass.getFields().stream())
-                .map(com.example.diffanalyzer.model.internal.ParsedField::getName)
-                .collect(Collectors.toCollection(TreeSet::new));
-        Set<String> methodBodyHashes = classes.stream()
-                .flatMap(parsedClass -> parsedClass.getMethods().stream())
-                .map(method -> Integer.toHexString(Objects.hash(method.getBody())))
-                .collect(Collectors.toCollection(TreeSet::new));
-        String packageName = javaStructureExtractor.extractPackageName(sourceCode, request.getJavaVersion());
-        String primaryClassName = classNames.stream().findFirst().orElse("");
-        return new StructureFingerprint(classNames, methodSignatures, fieldNames, methodBodyHashes, packageName, primaryClassName);
+    private StructureFingerprint createFingerprint(
+            String sourceCode,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
+        String cacheKey = sourceCode == null ? "" : sourceCode;
+        return fingerprintCache.computeIfAbsent(cacheKey, ignored -> {
+            List<ParsedClass> classes = javaStructureExtractor.extractClasses(sourceCode, request.getJavaVersion());
+            Set<String> classNames = classes.stream()
+                    .map(ParsedClass::getName)
+                    .collect(Collectors.toCollection(TreeSet::new));
+            Set<String> methodSignatures = classes.stream()
+                    .flatMap(parsedClass -> parsedClass.getMethods().stream())
+                    .map(com.example.diffanalyzer.model.internal.ParsedMethod::getSignature)
+                    .collect(Collectors.toCollection(TreeSet::new));
+            Set<String> fieldNames = classes.stream()
+                    .flatMap(parsedClass -> parsedClass.getFields().stream())
+                    .map(com.example.diffanalyzer.model.internal.ParsedField::getName)
+                    .collect(Collectors.toCollection(TreeSet::new));
+            Set<String> methodBodyHashes = classes.stream()
+                    .flatMap(parsedClass -> parsedClass.getMethods().stream())
+                    .map(method -> Integer.toHexString(Objects.hash(method.getBody())))
+                    .collect(Collectors.toCollection(TreeSet::new));
+            String packageName = javaStructureExtractor.extractPackageName(sourceCode, request.getJavaVersion());
+            String primaryClassName = classNames.stream().findFirst().orElse("");
+            String normalizedSourceSignature = normalizeSourceForMoveDetection(sourceCode);
+            return new StructureFingerprint(
+                    classNames,
+                    methodSignatures,
+                    fieldNames,
+                    methodBodyHashes,
+                    packageName,
+                    primaryClassName,
+                    normalizedSourceSignature);
+        });
     }
 
     private boolean shouldExclude(GitDiffService.ChangedJavaFile changedFile, DiffRequest request) {
@@ -401,23 +621,23 @@ public class DiffOrchestratorService {
         SourcePathInfo newInfo = extractSourcePathInfo(newPath);
         int score = 0;
 
-        if (!oldInfo.relativePath().isBlank() && oldInfo.relativePath().equals(newInfo.relativePath())) {
+        if (!oldInfo.relativePath().isBlank() && equalsIgnoreCase(oldInfo.relativePath(), newInfo.relativePath())) {
             score += 6;
         }
-        if (!oldInfo.sourceRoot().isBlank() && oldInfo.sourceRoot().equals(newInfo.sourceRoot())) {
+        if (!oldInfo.sourceRoot().isBlank() && equalsIgnoreCase(oldInfo.sourceRoot(), newInfo.sourceRoot())) {
             score += 2;
         }
-        if (!oldInfo.relativeDirectory().isBlank() && oldInfo.relativeDirectory().equals(newInfo.relativeDirectory())) {
+        if (!oldInfo.relativeDirectory().isBlank() && equalsIgnoreCase(oldInfo.relativeDirectory(), newInfo.relativeDirectory())) {
             score += 2;
         }
         if (!oldFingerprint.packageName().isBlank() && oldFingerprint.packageName().equals(newFingerprint.packageName())) {
             score += 3;
         }
         if (!oldFingerprint.primaryClassName().isBlank()
-                && oldFingerprint.primaryClassName().equals(newFingerprint.primaryClassName())) {
+                && equalsIgnoreCase(oldFingerprint.primaryClassName(), newFingerprint.primaryClassName())) {
             score += 3;
         }
-        if (!oldInfo.moduleName().isBlank() && !newInfo.moduleName().isBlank() && !oldInfo.moduleName().equals(newInfo.moduleName())) {
+        if (!oldInfo.moduleName().isBlank() && !newInfo.moduleName().isBlank() && !equalsIgnoreCase(oldInfo.moduleName(), newInfo.moduleName())) {
             score += 1;
         }
 
@@ -448,6 +668,23 @@ public class DiffOrchestratorService {
         return new SourcePathInfo(moduleName, trimSlashes(sourceRoot), relativePath, directoryOf(relativePath));
     }
 
+    private String normalizeSourceForMoveDetection(String sourceCode) {
+        if (sourceCode == null || sourceCode.isBlank()) {
+            return "";
+        }
+        String withoutPackage = PACKAGE_LINES.matcher(sourceCode).replaceAll("");
+        String withoutImports = IMPORT_LINES.matcher(withoutPackage).replaceAll("");
+        return methodNormalizer.normalize(withoutImports, true, true);
+    }
+
+    private boolean equalsIgnoreCase(String first, String second) {
+        return normalizeForComparison(first).equals(normalizeForComparison(second));
+    }
+
+    private String normalizeForComparison(String value) {
+        return value == null ? "" : value.toLowerCase(Locale.ROOT);
+    }
+
     private String directoryOf(String relativePath) {
         if (relativePath == null || relativePath.isBlank() || !relativePath.contains("/")) {
             return "";
@@ -470,6 +707,23 @@ public class DiffOrchestratorService {
         return path == null ? "" : Path.of(path).getFileName().toString();
     }
 
+    private String copyTarget(
+            String newPath,
+            String oldContent,
+            String newContent,
+            DiffRequest request,
+            Map<String, StructureFingerprint> fingerprintCache) {
+        StructureFingerprint oldFingerprint = createFingerprint(oldContent, request, fingerprintCache);
+        StructureFingerprint newFingerprint = createFingerprint(newContent, request, fingerprintCache);
+        if (!newFingerprint.primaryClassName().isBlank()) {
+            return newFingerprint.primaryClassName();
+        }
+        if (!oldFingerprint.primaryClassName().isBlank()) {
+            return oldFingerprint.primaryClassName();
+        }
+        return fileNameOf(newPath);
+    }
+
     private record AnalysisCandidate(
             String reportPath,
             String oldPath,
@@ -486,7 +740,8 @@ public class DiffOrchestratorService {
             Set<String> fieldNames,
             Set<String> methodBodyHashes,
             String packageName,
-            String primaryClassName) {
+            String primaryClassName,
+            String normalizedSourceSignature) {
     }
 
     private record SourcePathInfo(

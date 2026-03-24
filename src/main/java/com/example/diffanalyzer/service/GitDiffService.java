@@ -65,6 +65,14 @@ public class GitDiffService {
         }
     }
 
+    public List<String> listJavaFilesAtRevision(String repoPath, String revision) {
+        try (Repository repository = openRepository(repoPath)) {
+            return gitContentReader.listJavaFiles(repository, revision);
+        } catch (IOException exception) {
+            throw new DiffAnalysisException("Failed to open repository for listing Java files", exception);
+        }
+    }
+
     private Repository openRepository(String repoPath) throws IOException {
         Path path = Path.of(repoPath).toAbsolutePath().normalize();
         if (!Files.exists(path)) {
